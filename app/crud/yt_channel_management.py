@@ -1,5 +1,6 @@
 # app/crud/yt_channel_management.py
 import uuid
+from collections import Counter
 from datetime import date, datetime
 from typing import Optional, Sequence
 
@@ -12,6 +13,12 @@ from app.models.yt_media_upload import YtMediaAsset
 from app.models.yt_channel_management import YtUploadJob, YtUploadQuotaDay, YtUploadTarget
 from app.models.yt_management import YouTubeAccount
 from app.utils.datetime_utils import ensure_utc, utc_now
+from app.utils.yt_dispatch import (
+    WaitingTarget,
+    fair_select,
+    user_cap,
+    waiting_reason,
+)
 from app.utils.yt_media_upload import MediaAssetStatus
 from app.utils.yt_channel_management import (
     ACTIVE_TARGET_STATUSES,
@@ -337,6 +344,13 @@ async def claim_next_target(
     size = await session.scalar(
         select(YtUploadJob.source_size_bytes).where(YtUploadJob.id == target.job_id)
     )
+    _activate_target(target, size, now)
+    await session.flush()
+    return target
+
+
+def _activate_target(target: YtUploadTarget, size: Optional[int], now: datetime) -> None:
+    """Turn a waiting target into a running one and give it a fresh lease."""
     resumed = bool(target.resumable_uri) and bool(size)
     target.status = UploadTargetStatus.UPLOADING.value
     target.attempts = target.attempts + 1
@@ -351,8 +365,150 @@ async def claim_next_target(
     target.finished_at = None
     if target.started_at is None:
         target.started_at = now
+
+
+async def claim_for_dispatch(
+    session: AsyncSession,
+    *,
+    now: datetime,
+    total_slots: int,
+    user_min_slots: int,
+    job_cap: int,
+    candidate_limit: int,
+) -> list[tuple[uuid.UUID, str, uuid.UUID]]:
+    """Claim the next targets for the Celery workers, fairly (see utils/yt_dispatch.py).
+
+    Returns (target_id, lease_token, job_id) for each claimed target. The claim only
+    marks the target as UPLOADING with a new lease; the caller then queues one Celery task
+    per target. Call this while holding the dispatcher advisory lock.
+    """
+    running = (
+        await session.execute(
+            select(YtUploadJob.user_id, YtUploadTarget.account_id, YtUploadTarget.job_id)
+            .join(YtUploadJob, YtUploadJob.id == YtUploadTarget.job_id)
+            .where(YtUploadTarget.status == UploadTargetStatus.UPLOADING.value)
+        )
+    ).all()
+    free_slots = total_slots - len(running)
+    if free_slots <= 0:
+        return []
+
+    rows = (
+        await session.execute(
+            select(YtUploadTarget, YtUploadJob.user_id, YtUploadJob.source_size_bytes)
+            .join(YtUploadJob, YtUploadJob.id == YtUploadTarget.job_id)
+            .join(YtMediaAsset, YtMediaAsset.id == YtUploadJob.media_asset_id)
+            .where(
+                YtMediaAsset.status == MediaAssetStatus.READY.value,
+                or_(
+                    YtUploadTarget.status == UploadTargetStatus.PENDING.value,
+                    and_(
+                        YtUploadTarget.status == UploadTargetStatus.RETRYING.value,
+                        YtUploadTarget.next_attempt_at <= now,
+                    ),
+                ),
+            )
+            .order_by(YtUploadTarget.created_at, YtUploadTarget.id)
+            .limit(candidate_limit)
+            .with_for_update(skip_locked=True, of=YtUploadTarget)
+            .execution_options(populate_existing=True)
+        )
+    ).all()
+    if not rows:
+        return []
+
+    by_id = {target.id: (target, size) for target, _, size in rows}
+    waiting = [
+        WaitingTarget(
+            target_id=target.id,
+            user_id=user_id,
+            job_id=target.job_id,
+            account_id=target.account_id,
+            order=index,
+        )
+        for index, (target, user_id, _) in enumerate(rows)
+    ]
+    active_users = {row[0] for row in running} | {item.user_id for item in waiting}
+    chosen = fair_select(
+        waiting,
+        free_slots=free_slots,
+        active_by_user=Counter(row[0] for row in running),
+        active_accounts=[row[1] for row in running if row[1] is not None],
+        active_by_job=Counter(row[2] for row in running),
+        job_cap=max(1, job_cap),
+        cap_per_user=user_cap(total_slots, len(active_users), user_min_slots),
+    )
+
+    claimed = []
+    for item in chosen:
+        target, size = by_id[item.target_id]
+        _activate_target(target, size, now)
+        claimed.append((target.id, str(target.lease_token), target.job_id))
     await session.flush()
-    return target
+    return claimed
+
+
+async def waiting_context(
+    session: AsyncSession, job: YtUploadJob, *, now: datetime, media_ready: bool, job_cap: int
+) -> dict[uuid.UUID, tuple[Optional[int], Optional[str]]]:
+    """For each waiting target of a job: (queue position, reason it has not started).
+
+    The position counts every due target waiting for a worker, from all users, oldest
+    first (1 = next). It is an estimate: the dispatcher also rotates between users.
+    """
+    mine = [t for t in job.targets if t.status in WAITING_TARGET_STATUSES]
+    if not mine:
+        return {}
+
+    ahead = (
+        await session.execute(
+            select(YtUploadTarget.id)
+            .join(YtUploadJob, YtUploadJob.id == YtUploadTarget.job_id)
+            .join(YtMediaAsset, YtMediaAsset.id == YtUploadJob.media_asset_id)
+            .where(
+                YtMediaAsset.status == MediaAssetStatus.READY.value,
+                or_(
+                    YtUploadTarget.status == UploadTargetStatus.PENDING.value,
+                    and_(
+                        YtUploadTarget.status == UploadTargetStatus.RETRYING.value,
+                        YtUploadTarget.next_attempt_at <= now,
+                    ),
+                ),
+            )
+            .order_by(YtUploadTarget.created_at, YtUploadTarget.id)
+            .limit(5000)
+        )
+    ).scalars().all()
+    position = {target_id: index + 1 for index, target_id in enumerate(ahead)}
+
+    account_ids = [t.account_id for t in mine if t.account_id is not None]
+    busy_accounts: set = set()
+    if account_ids:
+        busy_accounts = set(
+            (
+                await session.execute(
+                    select(YtUploadTarget.account_id).where(
+                        YtUploadTarget.account_id.in_(account_ids),
+                        YtUploadTarget.status == UploadTargetStatus.UPLOADING.value,
+                    )
+                )
+            ).scalars().all()
+        )
+    job_running = sum(1 for t in job.targets if t.status == UploadTargetStatus.UPLOADING.value)
+
+    result: dict[uuid.UUID, tuple[Optional[int], Optional[str]]] = {}
+    for target in mine:
+        reason = waiting_reason(
+            status=target.status,
+            error_code=target.error_code,
+            next_attempt_at=ensure_utc(target.next_attempt_at) if target.next_attempt_at else None,
+            now=now,
+            media_ready=media_ready,
+            account_busy=target.account_id in busy_accounts,
+            job_at_limit=job_running >= max(1, job_cap),
+        )
+        result[target.id] = (position.get(target.id), reason)
+    return result
 
 
 async def touch_target(
@@ -401,8 +557,19 @@ async def save_session(
 
 
 async def release_stale_targets(
-    session: AsyncSession, *, cutoff: datetime, max_attempts: int, now: datetime
+    session: AsyncSession,
+    *,
+    cutoff: datetime,
+    max_attempts: int,
+    now: datetime,
+    forgive_unstarted: bool = False,
 ) -> set[uuid.UUID]:
+    """Take back uploads whose worker went silent.
+
+    ``forgive_unstarted`` (Celery mode): a target that never opened a YouTube session was
+    probably only waiting in the queue or its worker died at once, so it is put back
+    WITHOUT using up one of its attempts.
+    """
     result = await session.execute(
         select(YtUploadTarget)
         .where(
@@ -417,7 +584,10 @@ async def release_stale_targets(
         job_ids.add(target.job_id)
         target.locked_at = None
         target.lease_token = None
-        if target.attempts >= max_attempts:
+        if forgive_unstarted and not target.resumable_uri and not target.bytes_confirmed:
+            target.status = UploadTargetStatus.PENDING.value
+            target.attempts = max(target.attempts - 1, 0)
+        elif target.attempts >= max_attempts:
             target.status = UploadTargetStatus.FAILED.value
             target.error_code = "interrupted"
             target.error_message = "The upload was interrupted and could not be completed."

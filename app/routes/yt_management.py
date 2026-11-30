@@ -4,7 +4,7 @@ import uuid
 from typing import Optional
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, Query, status
+from fastapi import APIRouter, BackgroundTasks, Query, status
 from fastapi.responses import RedirectResponse
 
 from app.config import settings
@@ -19,7 +19,9 @@ from app.schemas.yt_management import (
     UpdateAccountRequest,
     YouTubeAccountResponse,
 )
+from app.service.yt_analytics import YtAnalyticsService
 from app.service.yt_management import YouTubeManagementService
+from app.workers.sync_dispatch import schedule_channel_sync
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +54,17 @@ async def initiate_connect(
     )
 
 
+async def _start_first_sync(session, background_tasks: BackgroundTasks, account_id: uuid.UUID) -> None:
+    """A newly connected channel gets its data automatically (the only automatic sync).
+    It must never break the connect flow, so every problem is only logged."""
+    try:
+        user_id = await YtAnalyticsService(session).start_first_sync(account_id)
+        if user_id is not None:
+            await schedule_channel_sync(background_tasks, session, user_id, account_id)
+    except Exception:
+        logger.exception("Could not start the first sync of account %s", account_id)
+
+
 @router.get(
     "/callback",
     summary="Step 2 — Google OAuth callback",
@@ -62,6 +75,7 @@ async def initiate_connect(
 )
 async def oauth_callback(
     session: DbSession,
+    background_tasks: BackgroundTasks,
     code: Optional[str] = Query(default=None),
     state: Optional[str] = Query(default=None),
     error: Optional[str] = Query(default=None),
@@ -89,6 +103,7 @@ async def oauth_callback(
             reason="Something went wrong while connecting the account. Please try again.",
         )
 
+    await _start_first_sync(session, background_tasks, result.account.id)
     return _frontend_redirect(
         status="success",
         channel=result.account.channel_title,

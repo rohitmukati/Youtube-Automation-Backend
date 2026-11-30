@@ -377,6 +377,59 @@ async def get_video_aggregates(
     }
 
 
+async def get_snapshots_since(
+    session: AsyncSession, account_ids: Sequence[uuid.UUID], *, since: date
+) -> list[YtChannelSnapshot]:
+    """Snapshots of many channels in one query."""
+    if not account_ids:
+        return []
+    result = await session.execute(
+        select(YtChannelSnapshot).where(
+            YtChannelSnapshot.account_id.in_(list(account_ids)),
+            YtChannelSnapshot.snapshot_date >= since,
+        )
+    )
+    return list(result.scalars().all())
+
+
+async def get_earliest_snapshot_dates(
+    session: AsyncSession, account_ids: Sequence[uuid.UUID]
+) -> dict[uuid.UUID, date]:
+    if not account_ids:
+        return {}
+    result = await session.execute(
+        select(YtChannelSnapshot.account_id, func.min(YtChannelSnapshot.snapshot_date))
+        .where(YtChannelSnapshot.account_id.in_(list(account_ids)))
+        .group_by(YtChannelSnapshot.account_id)
+    )
+    return {row[0]: row[1] for row in result.all()}
+
+
+async def get_top_videos_by_accounts(
+    session: AsyncSession, account_ids: Sequence[uuid.UUID]
+) -> dict[uuid.UUID, YtVideo]:
+    """The most viewed video of every channel, in one query."""
+    if not account_ids:
+        return {}
+    ranked = (
+        select(
+            YtVideo.id.label("video_row_id"),
+            func.row_number()
+            .over(
+                partition_by=YtVideo.account_id,
+                order_by=(YtVideo.view_count.desc(), YtVideo.id),
+            )
+            .label("rank"),
+        )
+        .where(YtVideo.account_id.in_(list(account_ids)))
+        .subquery()
+    )
+    result = await session.execute(
+        select(YtVideo).join(ranked, YtVideo.id == ranked.c.video_row_id).where(ranked.c.rank == 1)
+    )
+    return {video.account_id: video for video in result.scalars().all()}
+
+
 async def get_top_video(session: AsyncSession, account_id: uuid.UUID) -> Optional[YtVideo]:
     result = await session.execute(
         select(YtVideo)
@@ -388,16 +441,22 @@ async def get_top_video(session: AsyncSession, account_id: uuid.UUID) -> Optiona
 
 
 async def get_cache(
-    session: AsyncSession, account_id: uuid.UUID, cache_key: str
+    session: AsyncSession,
+    account_id: uuid.UUID,
+    cache_key: str,
+    *,
+    allow_stale: bool = False,
 ) -> Optional[YtAnalyticsCache]:
+    """A cached report. With allow_stale an expired row is returned too, so a page never
+    waits for YouTube just because the data is old."""
+    conditions = [
+        YtAnalyticsCache.account_id == account_id,
+        YtAnalyticsCache.cache_key == cache_key,
+    ]
+    if not allow_stale:
+        conditions.append(YtAnalyticsCache.expires_at > utc_now())
     result = await session.execute(
-        select(YtAnalyticsCache)
-        .where(
-            YtAnalyticsCache.account_id == account_id,
-            YtAnalyticsCache.cache_key == cache_key,
-            YtAnalyticsCache.expires_at > utc_now(),
-        )
-        .execution_options(populate_existing=True)
+        select(YtAnalyticsCache).where(*conditions).execution_options(populate_existing=True)
     )
     return result.scalar_one_or_none()
 
@@ -411,7 +470,14 @@ async def set_cache(
     ttl_seconds: int,
 ) -> YtAnalyticsCache:
     now = utc_now()
-    await session.execute(delete(YtAnalyticsCache).where(YtAnalyticsCache.expires_at <= now))
+    # Expired rows are still useful (they are shown until a Sync replaces them), so they
+    # are only removed after the retention time.
+    await session.execute(
+        delete(YtAnalyticsCache).where(
+            YtAnalyticsCache.expires_at
+            <= now - timedelta(seconds=settings.yt_analytics_cache_retention_seconds)
+        )
+    )
     result = await session.execute(
         select(YtAnalyticsCache).where(
             YtAnalyticsCache.account_id == account_id,

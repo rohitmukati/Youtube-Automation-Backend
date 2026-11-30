@@ -25,7 +25,27 @@ class SyncStatusResponse(BaseModel):
     last_synced_at: Optional[datetime] = None
     videos_synced: int = 0
     error: Optional[str] = None
+    # Not synced for 12 hours (or never): the UI reminds the user to sync.
     is_stale: bool = True
+    # False while a sync runs or the channel was synced less than 3 hours ago.
+    can_sync: bool = True
+    # When the next sync is allowed (None = now, or a sync is running).
+    next_sync_allowed_at: Optional[datetime] = None
+
+
+class SyncAllItem(BaseModel):
+    account_id: uuid.UUID
+    channel_title: str
+    # started | running | cooldown | needs_reconnect
+    result: str
+    next_sync_allowed_at: Optional[datetime] = None
+
+
+class SyncAllResponse(BaseModel):
+    started: list[SyncAllItem]
+    skipped: list[SyncAllItem]
+    # Earliest time a skipped channel can be synced (None when nothing waits for time).
+    next_sync_allowed_at: Optional[datetime] = None
 
 
 class ChannelGrowth(BaseModel):

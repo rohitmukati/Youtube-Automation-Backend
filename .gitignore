@@ -225,3 +225,5 @@ __marimo__/
 .zip
 tests/
 tests
+claude/
+claude

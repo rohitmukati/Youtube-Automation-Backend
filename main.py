@@ -10,6 +10,7 @@ from app.core.database import create_tables, dispose_engine
 from app.core.handlers import register_exception_handlers
 from app.core.logging import setup_logging
 from app.core.observability import RequestIdMiddleware, init_sentry
+from app.core.job_events import close_job_events
 from app.core.redis import close_redis
 from app.routes import api_router
 from app.routes import health
@@ -28,11 +29,17 @@ async def lifespan(application: FastAPI):
         logger.warning(
             "REDIS_URL is not set in production: rate limits are per instance only"
         )
-    worker = start_worker() if settings.yt_upload_worker_enabled else None
-    logger.info("%s started in %s mode", settings.app_name, settings.app_env)
+    worker = start_worker() if settings.inprocess_worker_enabled else None
+    logger.info(
+        "%s started in %s mode, uploads run %s",
+        settings.app_name,
+        settings.app_env,
+        "in Celery workers" if settings.celery_mode else "inside this process",
+    )
     yield
     if worker is not None:
         await stop_worker(worker)
+    await close_job_events()
     await close_redis()
     await dispose_engine()
     logger.info("%s stopped", settings.app_name)

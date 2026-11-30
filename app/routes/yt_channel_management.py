@@ -3,10 +3,11 @@ import uuid
 from datetime import datetime
 from typing import Annotated, Optional
 
-from fastapi import APIRouter, Depends, Query, status, File, Form, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile, status
+from fastapi.responses import StreamingResponse
 
 from app.config import settings
-from app.core.dependencies import CurrentUser, DbSession
+from app.core.dependencies import CurrentUser, DbSession, StreamUserId
 from app.core.rate_limit import rate_limit
 from app.schemas.yt_channel_management import (
     CreateUploadRequest,
@@ -20,6 +21,11 @@ from app.schemas.yt_channel_management import (
 )
 from app.schemas.yt_media_upload import MediaStateResponse
 from app.service.yt_channel_management import YtChannelManagementService
+from app.service.yt_upload_events import (
+    check_stream_allowed,
+    load_snapshot_for_route,
+    stream_upload_events,
+)
 from app.utils.yt_channel_management import UploadJobStatus
 
 router = APIRouter(prefix="/yt-channels", tags=["YouTube Channel Management"])
@@ -140,6 +146,37 @@ async def get_upload(
     session: DbSession,
 ) -> UploadJobDetail:
     return await YtChannelManagementService(session).get_upload(current_user.id, job_id)
+
+
+@router.get(
+    "/uploads/{job_id}/events",
+    summary="Live status of an upload (Server-Sent Events)",
+    description=(
+        "Stays open and pushes the full upload detail (event `snapshot`) whenever something "
+        "changed: per channel progress, which channel is uploading and which waits in the "
+        "queue. Ends with `done` when everything is finished; `reconnect` means connect again. "
+        "Send the normal Authorization header (use fetch, not EventSource). "
+        "GET /uploads/{id} keeps working as a fallback."
+    ),
+    response_class=StreamingResponse,
+    responses={200: {"content": {"text/event-stream": {}}}},
+)
+async def upload_events(
+    job_id: uuid.UUID,
+    request: Request,
+    user_id: StreamUserId,
+) -> StreamingResponse:
+    check_stream_allowed(user_id)
+    initial = await load_snapshot_for_route(user_id, job_id)  # 404 for an unknown job
+    return StreamingResponse(
+        stream_upload_events(user_id, job_id, request.is_disconnected, initial=initial),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",  # nginx: do not buffer the stream
+            "Connection": "keep-alive",
+        },
+    )
 
 
 @router.get(

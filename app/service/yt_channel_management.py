@@ -50,6 +50,9 @@ from app.service.yt_media_upload import YtMediaUploadService
 from app.utils import bucket
 from app.utils.datetime_utils import ensure_utc, utc_now
 from app.utils.upload_resources import calculate_parallel_upload_limit
+from app.utils.yt_dispatch import overall_percent
+from app.core.job_events import publish_job_event_async
+from app.workers.dispatch_trigger import kick_dispatcher
 from app.utils.yt_ai_insights import parse_model_json
 from app.utils.yt_channel_management import (
     ACTIVE_TARGET_STATUSES,
@@ -114,6 +117,12 @@ def _summary_data(job: YtUploadJob, asset: Optional[YtMediaAsset]) -> dict:
         "failed_count": counts[UploadTargetStatus.FAILED.value],
         "cancelled_count": counts[UploadTargetStatus.CANCELLED.value],
         "active_count": sum(counts[value] for value in ACTIVE_TARGET_STATUSES),
+        "uploading_count": counts[UploadTargetStatus.UPLOADING.value],
+        "waiting_count": counts[UploadTargetStatus.PENDING.value]
+        + counts[UploadTargetStatus.RETRYING.value],
+        "overall_percent": overall_percent(
+            (target.status, target.progress_percent) for target in job.targets
+        ),
         "created_at": job.created_at,
         "updated_at": job.updated_at,
     }
@@ -141,10 +150,16 @@ def _to_list_item(
 
 
 def _to_target(
-    target: YtUploadTarget, emails: dict[uuid.UUID, Optional[str]]
+    target: YtUploadTarget,
+    emails: dict[uuid.UUID, Optional[str]],
+    size_bytes: int = 0,
+    waiting: Optional[dict] = None,
 ) -> UploadTargetResponse:
     response = UploadTargetResponse.model_validate(target)
     response.account_email = emails.get(target.account_id)
+    response.bytes_total = size_bytes
+    if waiting and target.id in waiting:
+        response.queue_position, response.waiting_reason = waiting[target.id]
     return response
 
 
@@ -152,6 +167,7 @@ def _to_detail(
     job: YtUploadJob,
     emails: dict[uuid.UUID, Optional[str]],
     asset: Optional[YtMediaAsset],
+    waiting: Optional[dict] = None,
 ) -> UploadJobDetail:
     return UploadJobDetail(
         **_summary_data(job, asset),
@@ -170,7 +186,10 @@ def _to_detail(
         source_content_type=job.source_content_type,
         thumbnail_file_id=job.thumbnail_file_id,
         thumbnail_file_name=job.thumbnail_file_name,
-        targets=[_to_target(target, emails) for target in job.targets],
+        targets=[
+            _to_target(target, emails, job.source_size_bytes, waiting)
+            for target in job.targets
+        ],
     )
 
 
@@ -643,6 +662,8 @@ class YtChannelManagementService:
         await crud.refresh_job_status(self._session, job.id)
         await self._session.commit()
         logger.info("Upload job %s media is ready", job.id)
+        await kick_dispatcher()
+        await publish_job_event_async(job.id)
         fresh = await self._get_job(user_id, job_id)
         return _to_detail(fresh, await self._load_emails([fresh]), asset)
 
@@ -700,7 +721,20 @@ class YtChannelManagementService:
         self, user_id: uuid.UUID, job_id: uuid.UUID
     ) -> UploadJobDetail:
         job = await self._get_job(user_id, job_id)
-        return _to_detail(job, await self._load_emails([job]), await self._asset_of(job))
+        asset = await self._asset_of(job)
+        job_cap = (
+            settings.upload_parallel_per_job
+            if settings.celery_mode
+            else getattr(job, "parallel_upload_limit", 1)
+        )
+        waiting = await crud.waiting_context(
+            self._session,
+            job,
+            now=utc_now(),
+            media_ready=asset is not None and asset.status == MediaAssetStatus.READY.value,
+            job_cap=job_cap,
+        )
+        return _to_detail(job, await self._load_emails([job]), asset, waiting)
 
     async def retry_upload(
         self, user_id: uuid.UUID, job_id: uuid.UUID
@@ -750,6 +784,8 @@ class YtChannelManagementService:
         await crud.refresh_job_status(self._session, job.id)
         await self._session.commit()
         logger.info("Retrying %s channels of upload job %s", len(retryable), job.id)
+        await kick_dispatcher()
+        await publish_job_event_async(job.id)
         fresh = await self._get_job(user_id, job_id)
         return _to_detail(fresh, await self._load_emails([fresh]), asset)
 
@@ -766,6 +802,7 @@ class YtChannelManagementService:
         new_status = await crud.refresh_job_status(self._session, job.id)
         await self._session.commit()
         logger.info("Upload job %s cancelled (%s channels)", job.id, cancelled)
+        await publish_job_event_async(job.id)
 
         if new_status is UploadJobStatus.CANCELLED and job.media_asset_id is not None:
             await self._discard_quietly(job.media_asset_id)

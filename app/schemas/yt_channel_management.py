@@ -137,8 +137,16 @@ class UploadTargetResponse(BaseModel):
     progress_percent: int
     attempts: int
     bytes_confirmed: int = 0
+    # Size of the video (same for every channel of one upload), so the UI can show
+    # "120 MB of 200 MB" without another request.
+    bytes_total: int = 0
     max_attempts: int = settings.yt_upload_max_attempts
     next_attempt_at: Optional[datetime] = None
+    # Only for targets that are waiting: place in the worker queue (1 = next) and why
+    # the target has not started: retry_scheduled | quota_wait | channel_busy | job_limit
+    # | waiting_for_worker | file_not_ready. Only filled by the detail endpoint.
+    queue_position: Optional[int] = None
+    waiting_reason: Optional[str] = None
     youtube_video_id: Optional[str] = None
     youtube_url: Optional[str] = None
     thumbnail_status: ThumbnailStatus
@@ -164,6 +172,11 @@ class UploadJobSummary(BaseModel):
     failed_count: int
     cancelled_count: int
     active_count: int
+    # active_count = uploading_count + waiting_count
+    uploading_count: int = 0
+    waiting_count: int = 0
+    # Whole upload progress 0-100 (finished channels count 100, waiting ones 0).
+    overall_percent: int = 0
     created_at: datetime
     updated_at: datetime
 

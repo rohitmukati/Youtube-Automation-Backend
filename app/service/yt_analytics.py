@@ -3,6 +3,7 @@ import asyncio
 import logging
 import statistics
 import uuid
+from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any, Optional
@@ -22,6 +23,7 @@ from app.core.exceptions import (
     ValidationError,
     YouTubeApiError,
     YouTubeQuotaError,
+    SyncCooldownError,
 )
 from app.crud import yt_analytics as analytics_crud
 from app.crud import yt_management as yt_crud
@@ -39,6 +41,8 @@ from app.schemas.yt_analytics import (
     PortfolioChannel,
     PortfolioOverviewResponse,
     PublishingInsightsResponse,
+    SyncAllItem,
+    SyncAllResponse,
     SyncStatusResponse,
     TopVideoRow,
     TopVideosResponse,
@@ -55,6 +59,16 @@ from app.schemas.yt_analytics import (
 from app.service.yt_management import YouTubeManagementService
 from app.utils.google_credentials import COMMENTS_SCOPE, is_permission_error
 from app.utils.datetime_utils import ensure_utc, utc_now
+from app.utils.yt_analytics_sync import (
+    REASON_COOLDOWN,
+    REASON_RUNNING,
+    active_failure,
+    failure_marker,
+    humanize_wait,
+    is_failure_marker,
+    sync_gate,
+)
+from app.utils.yt_growth import GROWTH_DAYS, growth_values, pick_on_or_before
 from app.utils.yt_analytics import (
     ContentType,
     DateRange,
@@ -196,6 +210,8 @@ def _retention_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 class YtAnalyticsService:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
+        # True only while a Sync refreshes the reports: then cached rows are ignored.
+        self._force_refresh = False
 
     async def _get_account(self, user_id: uuid.UUID, account_id: uuid.UUID) -> YouTubeAccount:
         account = await yt_crud.get_account_by_id(self._session, account_id, user_id)
@@ -244,8 +260,31 @@ class YtAnalyticsService:
         fetched: list[datetime] = []
 
         for key, query in specs.items():
-            cached = await analytics_crud.get_cache(self._session, account.id, key)
-            if cached is not None:
+            # A cached report is used even when it is older than its TTL: only a Sync
+            # (or the first time a range is opened) talks to YouTube, never a page refresh.
+            cached = (
+                None
+                if self._force_refresh
+                else await analytics_crud.get_cache(
+                    self._session, account.id, key, allow_stale=True
+                )
+            )
+            failure = (
+                active_failure(
+                    cached.payload,
+                    fetched_at=ensure_utc(cached.fetched_at),
+                    now=utc_now(),
+                    retry_seconds=settings.yt_analytics_failure_retry_seconds,
+                )
+                if cached is not None
+                else None
+            )
+            if failure is not None:
+                # YouTube failed on this report a short while ago: show it as unavailable
+                # and do not call YouTube again for every page refresh.
+                batch.errors[key] = YouTubeApiError(failure[0] or None, code=failure[1] or None)
+                batch.payloads[key] = None
+            elif cached is not None and not is_failure_marker(cached.payload):
                 batch.payloads[key] = cached.payload
                 fetched.append(ensure_utc(cached.fetched_at))
             else:
@@ -273,6 +312,8 @@ class YtAnalyticsService:
                 if error is not None:
                     batch.errors[key] = error
                     batch.payloads[key] = None
+                    if isinstance(error, YouTubeApiError):
+                        await self._remember_failure(account.id, key, error)
                     continue
                 batch.payloads[key] = payload
                 fetched.append(now)
@@ -293,6 +334,23 @@ class YtAnalyticsService:
             batch.fetched_at = min(fetched)
         return batch
 
+    async def _remember_failure(
+        self, account_id: uuid.UUID, key: str, error: YouTubeApiError
+    ) -> None:
+        """Store that YouTube failed on this report. A good older report is never replaced."""
+        existing = await analytics_crud.get_cache(
+            self._session, account_id, key, allow_stale=True
+        )
+        if existing is not None and not is_failure_marker(existing.payload):
+            return
+        await analytics_crud.set_cache(
+            self._session,
+            account_id=account_id,
+            cache_key=key,
+            payload=failure_marker(error.message, error.code),
+            ttl_seconds=settings.yt_analytics_report_ttl_seconds,
+        )
+
     def _sync_response(
         self, account_id: uuid.UUID, record: Optional[YtAnalyticsSync]
     ) -> SyncStatusResponse:
@@ -312,6 +370,14 @@ class YtAnalyticsService:
         is_stale = last_synced is None or (
             (now - last_synced).total_seconds() > settings.yt_analytics_sync_ttl_seconds
         )
+        gate = sync_gate(
+            status=status.value,
+            last_synced_at=last_synced,
+            finished_at=ensure_utc(record.finished_at) if record.finished_at else None,
+            now=now,
+            cooldown_seconds=settings.yt_analytics_sync_cooldown_seconds,
+            failed_cooldown_seconds=settings.yt_analytics_sync_failed_cooldown_seconds,
+        )
         return SyncStatusResponse(
             account_id=account_id,
             status=status,
@@ -321,6 +387,8 @@ class YtAnalyticsService:
             videos_synced=record.videos_synced,
             error=error,
             is_stale=is_stale,
+            can_sync=gate.allowed,
+            next_sync_allowed_at=gate.next_allowed_at,
         )
 
     async def get_sync_status(
@@ -337,19 +405,105 @@ class YtAnalyticsService:
         if account.needs_reconnect:
             raise ValidationError(_RECONNECT_MESSAGE)
 
-        stale_before = utc_now() - timedelta(seconds=settings.yt_analytics_sync_stale_seconds)
-        claimed = await analytics_crud.claim_sync(
-            self._session, account_id=account.id, user_id=user_id, stale_before=stale_before
+        current = self._sync_response(
+            account.id, await analytics_crud.get_sync(self._session, account.id)
         )
+        if current.status is SyncStatus.RUNNING:
+            return current, False  # already running: just report it
+        if not current.can_sync and current.next_sync_allowed_at is not None:
+            wait = int((current.next_sync_allowed_at - utc_now()).total_seconds())
+            raise SyncCooldownError(
+                wait,
+                f"This channel was synced recently. You can sync it again in "
+                f"{humanize_wait(wait)}.",
+            )
+
+        claimed = await self._claim(user_id, account.id)
         await self._session.commit()
         record = await analytics_crud.get_sync(self._session, account.id)
         return self._sync_response(account.id, record), claimed
+
+    async def _claim(self, user_id: uuid.UUID, account_id: uuid.UUID) -> bool:
+        stale_before = utc_now() - timedelta(seconds=settings.yt_analytics_sync_stale_seconds)
+        return await analytics_crud.claim_sync(
+            self._session, account_id=account_id, user_id=user_id, stale_before=stale_before
+        )
+
+    async def start_sync_all(self, user_id: uuid.UUID) -> SyncAllResponse:
+        """Claim a sync for every channel that is allowed to sync now.
+
+        Channels synced less than 3 hours ago, running ones and ones that need a reconnect
+        are skipped and reported, never an error: the same clock as the single-channel button.
+        """
+        accounts = [
+            account
+            for account in await yt_crud.get_accounts_by_user(self._session, user_id)
+            if account.is_active
+        ]
+        syncs = await analytics_crud.get_syncs_by_accounts(
+            self._session, [account.id for account in accounts]
+        )
+        started: list[SyncAllItem] = []
+        skipped: list[SyncAllItem] = []
+        for account in accounts:
+            item = {"account_id": account.id, "channel_title": account.channel_title}
+            if account.needs_reconnect:
+                skipped.append(SyncAllItem(**item, result="needs_reconnect"))
+                continue
+            current = self._sync_response(account.id, syncs.get(account.id))
+            if current.status is SyncStatus.RUNNING:
+                skipped.append(SyncAllItem(**item, result=REASON_RUNNING))
+            elif not current.can_sync:
+                skipped.append(
+                    SyncAllItem(
+                        **item,
+                        result=REASON_COOLDOWN,
+                        next_sync_allowed_at=current.next_sync_allowed_at,
+                    )
+                )
+            elif await self._claim(user_id, account.id):
+                started.append(SyncAllItem(**item, result="started"))
+            else:
+                skipped.append(SyncAllItem(**item, result=REASON_RUNNING))
+        await self._session.commit()
+
+        waits = [item.next_sync_allowed_at for item in skipped if item.next_sync_allowed_at]
+        return SyncAllResponse(
+            started=started,
+            skipped=skipped,
+            next_sync_allowed_at=min(waits) if waits else None,
+        )
+
+    async def start_first_sync(self, account_id: uuid.UUID) -> Optional[uuid.UUID]:
+        """Right after a channel is connected: claim its first sync. Returns the user id
+        when a sync was claimed (the caller then starts it), otherwise None.
+        A reconnect of a channel that already has data does not count as a first sync."""
+        account = await self._session.get(YouTubeAccount, account_id)
+        if account is None or not account.is_active or account.needs_reconnect:
+            return None
+        record = await analytics_crud.get_sync(self._session, account.id)
+        if record is not None and record.last_synced_at is not None:
+            return None
+        if not await self._claim(account.user_id, account.id):
+            return None
+        await self._session.commit()
+        return account.user_id
+
+    async def fail_unstarted_sync(self, account_id: uuid.UUID, message: str) -> None:
+        """A claimed sync could not be handed to a worker: do not leave it 'running'."""
+        record = await analytics_crud.get_sync(self._session, account_id)
+        if record is not None and record.status == SyncStatus.RUNNING.value:
+            await analytics_crud.finish_sync(
+                self._session, record, succeeded=False, error=clip(message, settings.yt_analytics_sync_error_max_length)
+            )
+            await self._session.commit()
 
     async def execute_sync(self, user_id: uuid.UUID, account_id: uuid.UUID) -> None:
         error: Optional[str] = None
         videos_synced = 0
         try:
             videos_synced = await self._sync_channel(user_id, account_id)
+            await self._refresh_reports(user_id, account_id)
         except AppException as exc:
             await self._session.rollback()
             error = exc.message
@@ -368,6 +522,52 @@ class YtAnalyticsService:
                 error=clip(error, settings.yt_analytics_sync_error_max_length),
             )
             await self._session.commit()
+
+    async def _refresh_reports(self, user_id: uuid.UUID, account_id: uuid.UUID) -> None:
+        """Load the reports of the standard ranges, so the dashboard opens instantly after a Sync.
+
+        Best effort: a failure here (quota, a missing permission) never fails the Sync, and an
+        old cached report is kept when its refresh fails.
+        """
+        try:
+            account = await self._get_account(user_id, account_id)
+        except AppException:
+            return
+        if account.needs_reconnect or not _has_analytics_scope(account):
+            return
+
+        none_range = {"start_date": None, "end_date": None}
+        self._force_refresh = True
+        try:
+            for days in settings.yt_analytics_prewarm_days:
+                calls = (
+                    lambda d=days: self.get_performance(user_id, account_id, days=d, **none_range),
+                    lambda d=days: self.get_audience(user_id, account_id, days=d, **none_range),
+                    lambda d=days: self.get_traffic(user_id, account_id, days=d, **none_range),
+                    lambda d=days: self.get_top_videos(
+                        user_id,
+                        account_id,
+                        days=d,
+                        limit=settings.yt_analytics_prewarm_top_videos_limit,
+                        **none_range,
+                    ),
+                )
+                for call in calls:
+                    try:
+                        await call()
+                    except AppException as exc:
+                        await self._session.rollback()
+                        logger.info(
+                            "Report refresh skipped for account %s (%s days): %s",
+                            account_id,
+                            days,
+                            exc.message,
+                        )
+                    except Exception:
+                        await self._session.rollback()
+                        logger.exception("Report refresh failed for account %s", account_id)
+        finally:
+            self._force_refresh = False
 
     async def _sync_channel(self, user_id: uuid.UUID, account_id: uuid.UUID) -> int:
         account = await self._get_account(user_id, account_id)
@@ -440,22 +640,50 @@ class YtAnalyticsService:
         growth = ChannelGrowth()
         if latest is None:
             return latest, growth
-        values: dict[str, Optional[int]] = {}
-        for days in (7, 28, 90):
-            earlier = await analytics_crud.get_snapshot_on_or_before(
+        earlier_by_days = {}
+        for days in GROWTH_DAYS:
+            earlier_by_days[days] = await analytics_crud.get_snapshot_on_or_before(
                 self._session, account_id, latest.snapshot_date - timedelta(days=days)
             )
-            if earlier is None:
-                values[f"subscribers_{days}d"] = None
-                values[f"views_{days}d"] = None
+        return latest, ChannelGrowth(**growth_values(latest, earlier_by_days))
+
+    async def _growth_many(self, account_ids: list[uuid.UUID]) -> dict[uuid.UUID, tuple]:
+        """Growth of many channels with 2 queries instead of ~4 per channel.
+
+        Gives exactly the same numbers as ``_growth``. A channel whose history is not covered
+        by the loaded window falls back to the one-by-one path, so nothing changes for it.
+        """
+        if not account_ids:
+            return {}
+        window_start = utc_now().date() - timedelta(days=settings.yt_analytics_growth_window_days)
+        rows = await analytics_crud.get_snapshots_since(
+            self._session, account_ids, since=window_start
+        )
+        earliest = await analytics_crud.get_earliest_snapshot_dates(self._session, account_ids)
+
+        by_account: dict[uuid.UUID, list] = defaultdict(list)
+        for row in rows:
+            by_account[row.account_id].append(row)
+
+        result: dict[uuid.UUID, tuple] = {}
+        for account_id in account_ids:
+            mine = sorted(by_account.get(account_id, []), key=lambda r: r.snapshot_date, reverse=True)
+            if not mine:
+                result[account_id] = await self._growth(account_id)
                 continue
-            values[f"subscribers_{days}d"] = (
-                latest.subscribers - earlier.subscribers
-                if latest.subscribers is not None and earlier.subscribers is not None
-                else None
-            )
-            values[f"views_{days}d"] = latest.total_views - earlier.total_views
-        return latest, ChannelGrowth(**values)
+            latest = mine[0]
+            earlier_by_days = {}
+            for days in GROWTH_DAYS:
+                target = latest.snapshot_date - timedelta(days=days)
+                found = pick_on_or_before(mine, target)
+                if found is None and earliest.get(account_id, window_start) < window_start:
+                    # Older snapshots exist outside the loaded window: ask for exactly that one.
+                    found = await analytics_crud.get_snapshot_on_or_before(
+                        self._session, account_id, target
+                    )
+                earlier_by_days[days] = found
+            result[account_id] = (latest, ChannelGrowth(**growth_values(latest, earlier_by_days)))
+        return result
 
     async def get_channel(self, user_id: uuid.UUID, account_id: uuid.UUID) -> ChannelOverviewResponse:
         account = await self._get_account(user_id, account_id)
@@ -1006,11 +1234,14 @@ class YtAnalyticsService:
             self._session, account_ids, since=utc_now() - timedelta(days=30)
         )
 
+        growths = await self._growth_many(account_ids)
+        top_videos = await analytics_crud.get_top_videos_by_accounts(self._session, account_ids)
+
         channels: list[PortfolioChannel] = []
         for account in accounts:
-            latest, growth = await self._growth(account.id)
+            latest, growth = growths[account.id]
             aggregate = aggregates.get(account.id, {})
-            top = await analytics_crud.get_top_video(self._session, account.id)
+            top = top_videos.get(account.id)
             channels.append(
                 PortfolioChannel(
                     account_id=account.id,

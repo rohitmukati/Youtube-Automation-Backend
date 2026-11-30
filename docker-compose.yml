@@ -1,0 +1,84 @@
+# Whole backend with one command:   docker compose up -d --build
+#
+#   api              FastAPI (http://localhost:8000)
+#   worker-uploads   Celery worker for the "uploads" queue (the real video uploads)
+#   worker-general   Celery worker for the "default" + "sync" queues (dispatcher, analytics sync)
+#   beat             Celery Beat, the timer. EXACTLY ONE, never scale it.
+#   redis            Redis 7 (Celery broker, rate limits, live upload events)
+#
+# The database (Supabase) and R2 stay outside; their keys come from your .env file.
+# Values below override .env so the containers talk to the compose Redis, not "localhost".
+
+x-app: &app
+  # No "build" here: the image is built ONCE, by the api service, and the others reuse it.
+  image: hubbly-backend:local
+  env_file: .env
+  environment: &app-env
+    REDIS_URL: redis://redis:6379/0
+    UPLOAD_EXECUTION_MODE: celery
+  depends_on:
+    redis:
+      condition: service_healthy
+  restart: unless-stopped
+  init: true
+
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    # Not published to the host (no clash with a Redis already running on 6379).
+
+  api:
+    <<: *app
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      <<: *app-env
+      WEB_CONCURRENCY: ${API_WORKERS:-1}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/live', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  worker-uploads:
+    <<: *app
+    # UPLOAD_TOTAL_SLOTS (in .env) must equal  worker-uploads containers x this concurrency.
+    command: >
+      celery -A app.core.celery_app:celery_app worker
+      -Q uploads -P threads -c ${UPLOAD_WORKER_CONCURRENCY:-4}
+      -l info -n uploads@%h
+    stop_grace_period: 60s
+
+  worker-general:
+    <<: *app
+    command: >
+      celery -A app.core.celery_app:celery_app worker
+      -Q default,sync -P threads -c ${GENERAL_WORKER_CONCURRENCY:-2}
+      -l info -n general@%h
+    stop_grace_period: 30s
+
+  beat:
+    <<: *app
+    command: >
+      celery -A app.core.celery_app:celery_app beat
+      -l info -s /tmp/celerybeat-schedule
+    # Never run more than one Beat: every job would be queued twice.
+    deploy:
+      replicas: 1
+
+  # One-off tool, not started by "up":  docker compose run --rm migrate
+  migrate:
+    <<: *app
+    profiles: ["tools"]
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    depends_on: []

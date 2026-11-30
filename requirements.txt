@@ -32,6 +32,9 @@ redis>=5.2,<7
 alembic>=1.14,<2
 sentry-sdk>=2.0,<3
 
+# ── New: background upload workers ─────────────────────────────────────
+celery[redis]>=5.4,<6
+
 pytest>=8.0
 pytest-asyncio>=0.24
 aiosqlite>=0.20

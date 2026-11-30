@@ -84,6 +84,15 @@ class RateLimitedError(TooManyAttemptsError):
         self.retry_after = retry_after
 
 
+class SyncCooldownError(RateLimitedError):
+    """A channel was synced too recently."""
+
+    code = "sync_cooldown"
+
+    def __init__(self, retry_after: int, message=None) -> None:
+        super().__init__(retry_after, message)
+
+
 class ServiceUnavailableError(AppException):
     status_code = 503
     code = "service_unavailable"

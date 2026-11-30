@@ -15,6 +15,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import settings
+from app.core.job_events import publish_job_event_async, publish_job_events_async
 from app.core.database import SessionFactory
 from app.core.exceptions import (
     AccountDisabledError,
@@ -97,13 +98,50 @@ class WorkerHandle:
 
 
 class YtUploadWorker:
-    def __init__(self, session_factory: async_sessionmaker[AsyncSession] = SessionFactory) -> None:
+    """Runs uploads. Two ways to use it:
+
+    * ``run_forever``  - the original in-process loop (UPLOAD_EXECUTION_MODE=inprocess).
+    * ``run_single``   - upload ONE already claimed target (a Celery task calls this).
+
+    ``stop_event`` only needs an ``is_set()`` method. Celery passes a threading.Event that
+    is set when the worker is shutting down, so a running upload stops cleanly and the
+    target is put back to resume from the last confirmed byte.
+    """
+
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession] = SessionFactory,
+        *,
+        stop_event=None,
+        executor_workers: Optional[int] = None,
+    ) -> None:
         self._session_factory = session_factory
-        self._stop_event = asyncio.Event()
+        self._stop_event = stop_event if stop_event is not None else asyncio.Event()
         self._executor = ThreadPoolExecutor(
-            max_workers=settings.yt_upload_concurrency + 4,
+            max_workers=executor_workers or settings.yt_upload_concurrency + 4,
             thread_name_prefix="yt-upload",
         )
+
+    def close(self) -> None:
+        self._executor.shutdown(wait=False, cancel_futures=True)
+
+    async def run_single(self, target_id: uuid.UUID, lease_token: str) -> bool:
+        """Upload one target that the dispatcher already claimed.
+
+        Returns False when the lease is not valid any more (the target was cancelled,
+        released by the reaper or claimed again): then nothing is done at all, so a
+        duplicate or late Celery message is harmless.
+        """
+        async with self._session_factory() as session:
+            alive = await crud.touch_target(
+                session, target_id, lease_token, now=utc_now()
+            )
+            await session.commit()
+        if not alive:
+            logger.info("Target %s: lease is gone, ignoring this task", target_id)
+            return False
+        await self._run_target(target_id, lease_token)
+        return True
 
     async def run_forever(self, stop_event: Optional[asyncio.Event] = None) -> None:
         if stop_event is not None:
@@ -186,7 +224,9 @@ class YtUploadWorker:
                 for job_id in sorted(job_ids)
             }
 
-        return await self._run_transaction(work)
+        result = await self._run_transaction(work)
+        await publish_job_events_async(job_ids)  # wake the live streams of these jobs
+        return result
 
     async def _claim(self) -> Optional[tuple[uuid.UUID, str]]:
         async def work(session):
@@ -212,12 +252,16 @@ class YtUploadWorker:
                 cutoff=cutoff,
                 max_attempts=settings.yt_upload_max_attempts,
                 now=now,
+                forgive_unstarted=settings.celery_mode,
             )
 
         job_ids = await self._run_transaction(work)
         await self._refresh_jobs(job_ids)
         if job_ids:
             logger.warning("Released interrupted uploads for %s jobs", len(job_ids))
+
+    async def sweep_stale(self) -> None:
+        await self._sweep_stale()
 
     async def _run_target(self, target_id: uuid.UUID, lease_token: str) -> None:
         failure: Optional[UploadFailure] = None
@@ -262,6 +306,7 @@ class YtUploadWorker:
 
         await self._record_success(plan, video_id)
         await self._apply_thumbnail(plan, credentials, video_id)
+        await publish_job_event_async(plan.job_id)  # thumbnail result is visible now
         await self._cleanup_if_completed(plan.job_id)
 
     async def _transfer(
@@ -532,7 +577,8 @@ class YtUploadWorker:
                 bytes_confirmed=confirmed,
             )
             await session.commit()
-            return alive
+        await publish_job_event_async(plan.job_id)
+        return alive
 
     async def _heartbeat(self, plan: _Plan, cancel: threading.Event) -> None:
         while True:

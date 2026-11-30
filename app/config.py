@@ -2,9 +2,9 @@
 import json
 from functools import lru_cache
 from pathlib import Path
-from typing import Annotated, ClassVar, List, Optional
+from typing import Annotated, ClassVar, List, Literal, Optional
 
-from pydantic import Field, SecretStr, ValidationError, field_validator
+from pydantic import Field, SecretStr, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -100,8 +100,11 @@ class Settings(BaseSettings):
     media_file_name_max_length: ClassVar[int] = 255
 
     yt_upload_max_accounts: ClassVar[int] = 50
-    yt_upload_max_attempts: ClassVar[int] = 6
-    yt_upload_retry_delays_seconds: ClassVar[List[int]] = [20, 60, 180, 300, 600]
+    # One normal run plus ONE retry per channel. Only temporary problems are retried
+    # (network, YouTube 5xx, storage hiccups); reconnect/invalid-details errors fail at once.
+    # Inside one run, YouTube chunks are already retried and resumed (yt_upload_chunk_retries).
+    yt_upload_max_attempts: ClassVar[int] = 2
+    yt_upload_retry_delays_seconds: ClassVar[List[int]] = [30]
     yt_upload_api_url: ClassVar[str] = "https://www.googleapis.com/upload/youtube/v3/videos"
     yt_upload_chunk_bytes: ClassVar[int] = 16 * 1024 * 1024
     yt_upload_chunk_alignment_bytes: ClassVar[int] = 256 * 1024
@@ -157,9 +160,25 @@ class Settings(BaseSettings):
     yt_analytics_scope: ClassVar[str] = "https://www.googleapis.com/auth/yt-analytics.readonly"
     yt_analytics_max_videos: ClassVar[int] = 2000
     yt_analytics_page_size: ClassVar[int] = 50
-    yt_analytics_sync_ttl_seconds: ClassVar[int] = 6 * 3600
+    # A channel counts as "not synced for a while" (is_stale, reminder popup) after this.
+    yt_analytics_sync_ttl_seconds: ClassVar[int] = 12 * 3600
+    # A channel can be synced again only after this (one clock for the channel button and
+    # "Sync all"). A FAILED sync may retry after the short failed cooldown.
+    yt_analytics_sync_cooldown_seconds: ClassVar[int] = 3 * 3600
+    yt_analytics_sync_failed_cooldown_seconds: ClassVar[int] = 300
     yt_analytics_sync_stale_seconds: ClassVar[int] = 900
     yt_analytics_report_ttl_seconds: ClassVar[int] = 3 * 3600
+    # A report YouTube failed to build is not asked for again for this long (or until a Sync).
+    yt_analytics_failure_retry_seconds: ClassVar[int] = 3600
+    # Reports are served from the database even after the TTL above has passed; only a
+    # Sync refreshes them. Rows are deleted this long after they went stale.
+    yt_analytics_cache_retention_seconds: ClassVar[int] = 2 * 86400
+    # A Sync also loads the reports for these ranges (in this order), so the dashboard
+    # opens instantly afterwards. 10 = the number of top videos the dashboard asks for.
+    yt_analytics_prewarm_days: ClassVar[list] = [28, 7, 90, 365]
+    yt_analytics_prewarm_top_videos_limit: ClassVar[int] = 10
+    # The overview reads this many days of snapshots in one query.
+    yt_analytics_growth_window_days: ClassVar[int] = 100
     yt_analytics_comments_ttl_seconds: ClassVar[int] = 6 * 3600
     yt_analytics_data_delay_days: ClassVar[int] = 2
     yt_analytics_default_days: ClassVar[int] = 28
@@ -251,7 +270,41 @@ class Settings(BaseSettings):
         "upload_create": (30, 600),
         "upload_ai_metadata": (20, 600),
         "upload_actions": (60, 300),
+        # Safety net only; the real limit is the 3 hour cooldown per channel.
+        "analytics_sync": (30, 600),
+        "analytics_sync_all": (10, 600),
     }
+
+    # ── Upload execution (Celery) ──
+    # Names of the two Celery queues. "uploads" only carries long upload tasks; "default"
+    # carries the short dispatcher/maintenance tasks, so they are never stuck behind uploads.
+    celery_upload_queue: ClassVar[str] = "uploads"
+    celery_default_queue: ClassVar[str] = "default"
+    # Analytics syncs (a minute or more each) get their own queue and workers.
+    celery_sync_queue: ClassVar[str] = "sync"
+    # How often Beat runs the dispatcher (new uploads start within this time at worst;
+    # the API also kicks it immediately when an upload becomes ready).
+    upload_dispatch_interval_seconds: ClassVar[float] = 5.0
+    upload_dispatch_candidate_limit: ClassVar[int] = 500
+    # Postgres advisory lock id: only one dispatcher runs at a time, even with 2 Beats.
+    upload_dispatch_lock_id: ClassVar[int] = 7_300_001
+    # A queued task nobody picked up within this time is dropped (the reaper re-queues it).
+    upload_task_expires_seconds: ClassVar[int] = 900
+    # Must be larger than the longest upload; Celery redelivers an unacked message after it.
+    celery_visibility_timeout_seconds: ClassVar[int] = 8 * 3600
+    media_reaper_beat_seconds: ClassVar[int] = 300
+
+    # ── Live upload updates (SSE) ──
+    # Longest wait between two database checks when Redis wake-ups work / do not work.
+    upload_stream_tick_seconds: ClassVar[float] = 15.0
+    upload_stream_fallback_tick_seconds: ClassVar[float] = 2.5
+    # Never read the database for one stream more often than this.
+    upload_stream_min_interval_seconds: ClassVar[float] = 1.0
+    # A comment line is sent at least this often so proxies keep the stream open.
+    upload_stream_heartbeat_seconds: ClassVar[float] = 10.0
+    # The stream ends after this; the browser reconnects by itself.
+    upload_stream_max_seconds: ClassVar[int] = 900
+    upload_stream_max_per_user: ClassVar[int] = 5
 
     # ── Observability ──
     sentry_traces_sample_rate: ClassVar[float] = 0.0
@@ -268,6 +321,19 @@ class Settings(BaseSettings):
     # How many reverse proxies sit in front of the app (load balancer, CDN...).
     # 0 = trust only the direct connection. Behind one AWS load balancer use 1.
     trusted_proxy_hops: int = 0
+
+    # UPLOAD_EXECUTION_MODE=inprocess  -> the API process uploads itself (default, as before)
+    # UPLOAD_EXECUTION_MODE=celery     -> Celery workers upload; needs REDIS_URL
+    upload_execution_mode: Literal["inprocess", "celery"] = "inprocess"
+    # CELERY_BROKER_URL=redis://...  (empty = use REDIS_URL)
+    celery_broker_url: Optional[SecretStr] = None
+    # Total uploads that may run at once across ALL workers
+    # (= number of upload worker containers x their --concurrency).
+    upload_total_slots: int = 20
+    # Channels of one video that may upload in parallel (celery mode).
+    upload_parallel_per_job: int = 3
+    # A user may always use at least this many slots, even when many users are active.
+    upload_user_min_slots: int = 4
 
     # SENTRY_DSN=https://...  (empty = Sentry off)
     sentry_dsn: Optional[str] = None
@@ -371,6 +437,25 @@ class Settings(BaseSettings):
             raise ValueError("REDIS_URL must start with redis:// or rediss://")
         return SecretStr(raw)
 
+    @field_validator("celery_broker_url")
+    @classmethod
+    def validate_celery_broker_url(cls, value: Optional[SecretStr]) -> Optional[SecretStr]:
+        if value is None:
+            return None
+        raw = value.get_secret_value().strip()
+        if not raw:
+            return None
+        if not raw.startswith(("redis://", "rediss://")):
+            raise ValueError("CELERY_BROKER_URL must start with redis:// or rediss://")
+        return SecretStr(raw)
+
+    @field_validator("upload_total_slots", "upload_parallel_per_job", "upload_user_min_slots")
+    @classmethod
+    def validate_positive_slots(cls, value: int) -> int:
+        if value < 1 or value > 1000:
+            raise ValueError("upload slot settings must be between 1 and 1000")
+        return value
+
     @field_validator("trusted_proxy_hops")
     @classmethod
     def validate_trusted_proxy_hops(cls, value: int) -> int:
@@ -392,9 +477,31 @@ class Settings(BaseSettings):
             return value
         return SecretStr(value.get_secret_value().replace(" ", ""))
 
+    @model_validator(mode="after")
+    def celery_mode_needs_a_broker(self) -> "Settings":
+        if self.upload_execution_mode == "celery" and self.celery_broker is None:
+            raise ValueError(
+                "UPLOAD_EXECUTION_MODE=celery needs REDIS_URL (or CELERY_BROKER_URL) to be set"
+            )
+        return self
+
     @property
     def redis_configured(self) -> bool:
         return self.redis_url is not None
+
+    @property
+    def celery_mode(self) -> bool:
+        return self.upload_execution_mode == "celery"
+
+    @property
+    def inprocess_worker_enabled(self) -> bool:
+        """The old in-API worker runs only in inprocess mode."""
+        return self.yt_upload_worker_enabled and not self.celery_mode
+
+    @property
+    def celery_broker(self) -> Optional[str]:
+        source = self.celery_broker_url or self.redis_url
+        return source.get_secret_value() if source is not None else None
 
     @property
     def is_production(self) -> bool:
@@ -452,6 +559,8 @@ def _check_fixed_values() -> None:
         problems.append("media_video_max_bytes does not fit in media_max_parts parts")
     if len(Settings.yt_upload_retry_delays_seconds) < 1:
         problems.append("yt_upload_retry_delays_seconds cannot be empty")
+    if Settings.yt_upload_max_attempts < 1:
+        problems.append("yt_upload_max_attempts must be at least 1")
     if problems:
         raise RuntimeError("Invalid fixed settings: " + "; ".join(problems))
 

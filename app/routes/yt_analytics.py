@@ -3,10 +3,11 @@ import uuid
 from datetime import date, datetime
 from typing import Annotated, Optional
 
-from fastapi import APIRouter, BackgroundTasks, Path, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Path, Query, status
 
 from app.config import settings
 from app.core.dependencies import CurrentUser, DbSession
+from app.core.rate_limit import rate_limit
 from app.schemas.yt_analytics import (
     AudienceResponse,
     ChannelOverviewResponse,
@@ -14,6 +15,7 @@ from app.schemas.yt_analytics import (
     PerformanceResponse,
     PortfolioOverviewResponse,
     PublishingInsightsResponse,
+    SyncAllResponse,
     SyncStatusResponse,
     TopVideosResponse,
     TrafficResponse,
@@ -22,7 +24,8 @@ from app.schemas.yt_analytics import (
     VideoDetailResponse,
     VideoListResponse,
 )
-from app.service.yt_analytics import YtAnalyticsService, run_sync_job
+from app.service.yt_analytics import YtAnalyticsService
+from app.workers.sync_dispatch import schedule_channel_sync
 from app.utils.yt_channel_management import PrivacyStatus
 from app.utils.yt_analytics import ContentType, SortOrder, VideoSort
 
@@ -74,11 +77,13 @@ async def get_sync_status(
     "/accounts/{account_id}/sync",
     response_model=SyncStatusResponse,
     status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(rate_limit("analytics_sync", scope="user"))],
     summary="Load or refresh the data of one channel",
     description=(
         "Loads the channel statistics and every video from YouTube in the background. "
-        "Poll the sync status endpoint until it is completed. If a sync is already running, "
-        "its current state is returned."
+        "A channel can be synced once every 3 hours (429 `sync_cooldown` otherwise; the "
+        "status has `next_sync_allowed_at`). Poll the sync status endpoint until it is "
+        "completed. If a sync is already running, its current state is returned."
     ),
 )
 async def start_sync(
@@ -87,9 +92,41 @@ async def start_sync(
     current_user: CurrentUser,
     session: DbSession,
 ) -> SyncStatusResponse:
-    result, started = await YtAnalyticsService(session).start_sync(current_user.id, account_id)
+    service = YtAnalyticsService(session)
+    result, started = await service.start_sync(current_user.id, account_id)
     if started:
-        background_tasks.add_task(run_sync_job, current_user.id, account_id)
+        await schedule_channel_sync(background_tasks, session, current_user.id, account_id)
+        return await service.get_sync_status(current_user.id, account_id)
+    return result
+
+
+@router.post(
+    "/sync-all",
+    response_model=SyncAllResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(rate_limit("analytics_sync_all", scope="user"))],
+    summary="Sync every connected channel that is allowed to sync now",
+    description=(
+        "Starts a sync for each channel that was not synced in the last 3 hours and is not "
+        "running. The others are listed under `skipped` with the reason and the time they can "
+        "be synced again. The same 3 hour clock as the single channel button."
+    ),
+)
+async def start_sync_all(
+    background_tasks: BackgroundTasks,
+    current_user: CurrentUser,
+    session: DbSession,
+) -> SyncAllResponse:
+    result = await YtAnalyticsService(session).start_sync_all(current_user.id)
+    queued = []
+    for item in result.started:
+        ok = await schedule_channel_sync(background_tasks, session, current_user.id, item.account_id)
+        if ok:
+            queued.append(item)
+        else:
+            item.result = "failed_to_start"
+            result.skipped.append(item)
+    result.started = queued
     return result
 
 
