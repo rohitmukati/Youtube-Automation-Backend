@@ -1,0 +1,84 @@
+name: Deploy development
+
+# Every push to the development branch: test, build the image, push it to ECR and roll the
+# four ECS services (api, worker-uploads, worker-general, beat). main is never deployed.
+on:
+  push:
+    branches: [development]
+
+# One deploy at a time; a newer push waits for the running one instead of cancelling it.
+concurrency:
+  group: deploy-dev-backend
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ap-southeast-2
+  ECR_REPOSITORY: hubbly-backend-development
+  ECS_CLUSTER: hubbly-dev
+  BACKEND_SECRET_ARN: arn:aws:secretsmanager:ap-southeast-2:825651620822:secret:hubbly/dev/backend-84pPlq
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: "sqlite+aiosqlite:///:memory:"
+      JWT_SECRET_KEY: ci-only-secret-key-with-at-least-32-characters
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: pytest -q
+
+  deploy:
+    needs: test
+    if: github.ref == 'refs/heads/development'
+    runs-on: ubuntu-latest
+    # The environment holds AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY and only allows the
+    # development branch. If you stored the keys as repository secrets, this still works.
+    environment: dev
+    env:
+      FRONTEND_URL: ${{ vars.FRONTEND_URL }}
+      API_URL: ${{ vars.API_URL }}
+      R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
+      R2_BUCKET_NAME: ${{ vars.R2_BUCKET_NAME }}
+      SMTP_USERNAME: ${{ vars.SMTP_USERNAME }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check repository variables
+        run: |
+          missing=0
+          for v in FRONTEND_URL API_URL R2_ACCOUNT_ID R2_BUCKET_NAME SMTP_USERNAME; do
+            if [ -z "${!v}" ]; then echo "::error::GitHub variable $v is empty (Settings > Secrets and variables > Actions > Variables)"; missing=1; fi
+          done
+          exit $missing
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and push image
+        id: image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Register task definitions and update services
+        run: deploy/ecs/deploy.sh "${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}"

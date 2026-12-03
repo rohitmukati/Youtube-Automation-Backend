@@ -1,0 +1,130 @@
+{
+  "family": "hubbly-dev-worker-uploads",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": [
+    "FARGATE"
+  ],
+  "cpu": "2048",
+  "memory": "4096",
+  "executionRoleArn": "arn:aws:iam::${AWS_ACCOUNT_ID}:role/hubbly-ecs-task-execution-role",
+  "runtimePlatform": {
+    "cpuArchitecture": "X86_64",
+    "operatingSystemFamily": "LINUX"
+  },
+  "containerDefinitions": [
+    {
+      "name": "worker-uploads",
+      "image": "${IMAGE}",
+      "essential": true,
+      "stopTimeout": 120,
+      "environment": [
+        {
+          "name": "APP_ENV",
+          "value": "production"
+        },
+        {
+          "name": "UPLOAD_EXECUTION_MODE",
+          "value": "celery"
+        },
+        {
+          "name": "UPLOAD_TOTAL_SLOTS",
+          "value": "20"
+        },
+        {
+          "name": "UPLOAD_PARALLEL_PER_JOB",
+          "value": "4"
+        },
+        {
+          "name": "R2_ACCOUNT_ID",
+          "value": "${R2_ACCOUNT_ID}"
+        },
+        {
+          "name": "R2_BUCKET_NAME",
+          "value": "${R2_BUCKET_NAME}"
+        },
+        {
+          "name": "SMTP_USERNAME",
+          "value": "${SMTP_USERNAME}"
+        },
+        {
+          "name": "FRONTEND_URL",
+          "value": "${FRONTEND_URL}"
+        },
+        {
+          "name": "GOOGLE_REDIRECT_URI",
+          "value": "${API_URL}/youtube/callback"
+        },
+        {
+          "name": "DB_AUTO_CREATE_TABLES",
+          "value": "false"
+        },
+        {
+          "name": "DB_TASK_POOL_SIZE",
+          "value": "1"
+        },
+        {
+          "name": "DB_TASK_MAX_OVERFLOW",
+          "value": "1"
+        }
+      ],
+      "secrets": [
+        {
+          "name": "DATABASE_URL",
+          "valueFrom": "${BACKEND_SECRET_ARN}:DATABASE_URL::"
+        },
+        {
+          "name": "JWT_SECRET_KEY",
+          "valueFrom": "${BACKEND_SECRET_ARN}:JWT_SECRET_KEY::"
+        },
+        {
+          "name": "TOKEN_ENCRYPTION_KEY",
+          "valueFrom": "${BACKEND_SECRET_ARN}:TOKEN_ENCRYPTION_KEY::"
+        },
+        {
+          "name": "R2_ACCESS_KEY_ID",
+          "valueFrom": "${BACKEND_SECRET_ARN}:R2_ACCESS_KEY_ID::"
+        },
+        {
+          "name": "R2_SECRET_ACCESS_KEY",
+          "valueFrom": "${BACKEND_SECRET_ARN}:R2_SECRET_ACCESS_KEY::"
+        },
+        {
+          "name": "SMTP_PASSWORD",
+          "valueFrom": "${BACKEND_SECRET_ARN}:SMTP_PASSWORD::"
+        },
+        {
+          "name": "GEMINI_API_KEY",
+          "valueFrom": "${BACKEND_SECRET_ARN}:GEMINI_API_KEY::"
+        },
+        {
+          "name": "REDIS_URL",
+          "valueFrom": "${BACKEND_SECRET_ARN}:REDIS_URL::"
+        }
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/hubbly-dev/worker-uploads",
+          "awslogs-region": "${AWS_REGION}",
+          "awslogs-stream-prefix": "ecs"
+        }
+      },
+      "command": [
+        "celery",
+        "-A",
+        "app.core.celery_app:celery_app",
+        "worker",
+        "-Q",
+        "uploads",
+        "-P",
+        "threads",
+        "-c",
+        "20",
+        "-l",
+        "info",
+        "-n",
+        "uploads@%h"
+      ]
+    }
+  ]
+}
