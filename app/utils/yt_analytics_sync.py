@@ -18,6 +18,7 @@ STATUS_FAILED = "failed"
 
 REASON_RUNNING = "running"
 REASON_COOLDOWN = "cooldown"
+REASON_DAILY_LIMIT = "daily_limit"  # the user spent today's YouTube data units
 
 
 @dataclass(frozen=True)

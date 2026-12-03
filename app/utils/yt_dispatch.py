@@ -40,6 +40,32 @@ def user_cap(total_slots: int, active_users: int, minimum: int) -> int:
     return max(int(minimum), int(total_slots) // max(1, int(active_users)))
 
 
+def effective_job_cap(
+    base: int,
+    *,
+    free_slots: int,
+    total_slots: int,
+    cap_mid: int = 0,
+    cap_high: int = 0,
+) -> int:
+    """Channels of one video that may run in parallel right now.
+
+    Normally ``base``. When the fleet is mostly idle the cap is raised so a lone user is
+    not held back: more than 50% of the slots free -> ``cap_mid``, more than 75% free ->
+    ``cap_high`` (never below ``base``). Running uploads are never stopped when the fleet
+    fills up again, only new starts use the lower cap. 0 turns a tier off.
+    """
+    base = max(1, int(base))
+    total = max(1, int(total_slots))
+    idle_percent = max(0, int(free_slots)) * 100 / total
+    cap = base
+    if idle_percent > 75:
+        cap = max(cap, int(cap_high), int(cap_mid))
+    elif idle_percent > 50:
+        cap = max(cap, int(cap_mid))
+    return cap
+
+
 def fair_select(
     waiting: Sequence[WaitingTarget],
     *,

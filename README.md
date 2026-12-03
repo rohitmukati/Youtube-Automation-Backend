@@ -151,7 +151,8 @@ Only these live in `.env`. Everything else is fixed in `app/config.py`.
 
 | Variable | Required | Purpose |
 |---|---|---|
-| `DATABASE_URL` | Yes | Supabase Postgres connection string. Use the Session pooler string from Connect in the Supabase dashboard. |
+| `DATABASE_URL` | Yes | Supabase Postgres connection string. Use the **Transaction pooler** string (port 6543) from Connect in the Supabase dashboard when Celery workers run. The Session pooler (port 5432) allows only about 15 clients in total and runs out quickly, see `docs/DB_CONNECTIONS.md`. |
+| `YT_DATA_UNITS_DAILY_LIMIT` | No | YouTube Data API units one user may spend per day on Analytics (Sync, comments), default 9000. Uploads have their own count (100 per user per day). See `docs/YOUTUBE_QUOTA.md`. |
 | `JWT_SECRET_KEY` | Yes | Random secret, at least 32 characters. Also used to hash reset codes. |
 | `APP_ENV` | No | `development` (default) or `production`. In production the interactive docs are off. |
 | `TOKEN_ENCRYPTION_KEY` | Yes | Fernet key used to encrypt Google tokens and saved upload sessions. |
@@ -177,7 +178,7 @@ The old `B2_*`, `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` variables are no 
 ### Supabase
 
 1. Create a project at supabase.com and keep the database password safe.
-2. Click Connect in the project, choose Session pooler and copy the string into `DATABASE_URL`. Replace the password placeholder and URL-encode special characters in the password.
+2. Click Connect in the project, choose Transaction pooler (port 6543; Session pooler is fine only for a single local process) and copy the string into `DATABASE_URL`. Replace the password placeholder and URL-encode special characters in the password.
 3. Start the app and check `GET /health/ready`. It should report the database as up.
 4. Enable row level security on every table so the public Supabase REST API cannot read them. The backend connects as the database owner and is not affected:
 

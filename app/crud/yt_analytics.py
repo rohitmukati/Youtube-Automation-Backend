@@ -11,10 +11,12 @@ from app.config import settings
 from app.models.yt_analytics import (
     YtAnalyticsCache,
     YtAnalyticsSync,
+    YtApiUnitDay,
     YtChannelSnapshot,
     YtVideo,
 )
 from app.utils.datetime_utils import utc_now
+from app.utils.yt_data_budget import can_spend
 from app.utils.yt_analytics import (
     ContentType,
     SortOrder,
@@ -239,9 +241,17 @@ async def upsert_videos(
 
 
 async def delete_videos_not_in(
-    session: AsyncSession, account_id: uuid.UUID, keep_ids: Sequence[str]
+    session: AsyncSession,
+    account_id: uuid.UUID,
+    keep_ids: Sequence[str],
+    *,
+    published_since: Optional[datetime] = None,
 ) -> int:
+    """Remove stored videos that are not in ``keep_ids``. With ``published_since`` only
+    videos published on/after that moment (the part of the list that was read completely)."""
     statement = delete(YtVideo).where(YtVideo.account_id == account_id)
+    if published_since is not None:
+        statement = statement.where(YtVideo.published_at >= published_since)
     if keep_ids:
         statement = statement.where(YtVideo.video_id.not_in(list(keep_ids)))
     result = await session.execute(statement)
@@ -497,3 +507,117 @@ async def set_cache(
 
 async def clear_account_cache(session: AsyncSession, account_id: uuid.UUID) -> None:
     await session.execute(delete(YtAnalyticsCache).where(YtAnalyticsCache.account_id == account_id))
+
+
+# ───────────────────────── YouTube Data API units per user and day ─────────────────────────
+
+_UNIT_ROWS_KEPT_DAYS = 7
+
+
+async def get_unit_day(session: AsyncSession, user_id: uuid.UUID, day: date) -> int:
+    """Analytics units the user spent on this day."""
+    value = await session.scalar(
+        select(YtApiUnitDay.sync_units).where(
+            YtApiUnitDay.user_id == user_id, YtApiUnitDay.day == day
+        )
+    )
+    return int(value or 0)
+
+
+async def reserve_sync_units(
+    session: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    day: date,
+    units: int,
+    limit: int,
+) -> bool:
+    """Spend ``units`` of the user's Analytics budget for the day, or refuse (False).
+
+    One atomic UPDATE, so two workers can never both spend the last units. The caller
+    must commit right away (a later rollback must not give the units back).
+    """
+    if units <= 0:
+        return True
+    if not can_spend(units=units, limit=limit, sync_units=0):
+        return False
+    for _ in range(2):
+        result = await session.execute(
+            update(YtApiUnitDay)
+            .where(
+                YtApiUnitDay.user_id == user_id,
+                YtApiUnitDay.day == day,
+                YtApiUnitDay.sync_units + units <= limit,
+            )
+            .values(sync_units=YtApiUnitDay.sync_units + units, updated_at=utc_now())
+        )
+        if (result.rowcount or 0) > 0:
+            return True
+        existing = await session.scalar(
+            select(YtApiUnitDay.day).where(
+                YtApiUnitDay.user_id == user_id, YtApiUnitDay.day == day
+            )
+        )
+        if existing is not None:
+            return False
+        await session.execute(
+            delete(YtApiUnitDay).where(
+                YtApiUnitDay.user_id == user_id,
+                YtApiUnitDay.day < day - timedelta(days=_UNIT_ROWS_KEPT_DAYS),
+            )
+        )
+        session.add(
+            YtApiUnitDay(
+                user_id=user_id, day=day, sync_units=units, updated_at=utc_now()
+            )
+        )
+        try:
+            await session.flush()
+            return True
+        except IntegrityError:
+            await session.rollback()  # another worker created the row first: try the UPDATE again
+    return False
+
+
+async def release_sync_units(
+    session: AsyncSession, *, user_id: uuid.UUID, day: date, units: int
+) -> None:
+    """Give back units that were reserved but not used (a page that was not needed)."""
+    if units <= 0:
+        return
+    await session.execute(
+        update(YtApiUnitDay)
+        .where(YtApiUnitDay.user_id == user_id, YtApiUnitDay.day == day)
+        .values(
+            sync_units=case(
+                (YtApiUnitDay.sync_units >= units, YtApiUnitDay.sync_units - units),
+                else_=0,
+            ),
+            updated_at=utc_now(),
+        )
+    )
+
+
+async def get_video_refresh_rows(
+    session: AsyncSession, account_id: uuid.UUID
+) -> list[tuple[str, datetime, datetime]]:
+    """(video_id, published_at, stats_synced_at) of every stored video of a channel."""
+    result = await session.execute(
+        select(YtVideo.video_id, YtVideo.published_at, YtVideo.stats_synced_at).where(
+            YtVideo.account_id == account_id
+        )
+    )
+    return [(row[0], row[1], row[2]) for row in result.all()]
+
+
+async def delete_videos_by_ids(
+    session: AsyncSession, account_id: uuid.UUID, video_ids: Sequence[str]
+) -> int:
+    if not video_ids:
+        return 0
+    result = await session.execute(
+        delete(YtVideo).where(
+            YtVideo.account_id == account_id, YtVideo.video_id.in_(list(video_ids))
+        )
+    )
+    return result.rowcount or 0

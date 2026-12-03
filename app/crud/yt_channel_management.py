@@ -15,6 +15,7 @@ from app.models.yt_management import YouTubeAccount
 from app.utils.datetime_utils import ensure_utc, utc_now
 from app.utils.yt_dispatch import (
     WaitingTarget,
+    effective_job_cap,
     fair_select,
     user_cap,
     waiting_reason,
@@ -375,6 +376,8 @@ async def claim_for_dispatch(
     user_min_slots: int,
     job_cap: int,
     candidate_limit: int,
+    job_cap_mid: int = 0,
+    job_cap_high: int = 0,
 ) -> list[tuple[uuid.UUID, str, uuid.UUID]]:
     """Claim the next targets for the Celery workers, fairly (see utils/yt_dispatch.py).
 
@@ -435,7 +438,13 @@ async def claim_for_dispatch(
         active_by_user=Counter(row[0] for row in running),
         active_accounts=[row[1] for row in running if row[1] is not None],
         active_by_job=Counter(row[2] for row in running),
-        job_cap=max(1, job_cap),
+        job_cap=effective_job_cap(
+            job_cap,
+            free_slots=free_slots,
+            total_slots=total_slots,
+            cap_mid=job_cap_mid,
+            cap_high=job_cap_high,
+        ),
         cap_per_user=user_cap(total_slots, len(active_users), user_min_slots),
     )
 

@@ -36,7 +36,7 @@ class SyncStatusResponse(BaseModel):
 class SyncAllItem(BaseModel):
     account_id: uuid.UUID
     channel_title: str
-    # started | running | cooldown | needs_reconnect
+    # started | running | cooldown | needs_reconnect | daily_limit
     result: str
     next_sync_allowed_at: Optional[datetime] = None
 

@@ -130,3 +130,20 @@ class YtAnalyticsCache(Base):
         DateTime(timezone=True), default=utc_now, nullable=False
     )
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
+
+class YtApiUnitDay(Base):
+    """YouTube Data API units a user spent on Analytics (Sync, comments) on one Pacific
+    Time day. Uploads are NOT counted here: they have their own count (YtUploadQuotaDay)."""
+
+    __tablename__ = "yt_api_unit_days"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("users.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    day: Mapped[date] = mapped_column(Date, primary_key=True)
+    sync_units: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )

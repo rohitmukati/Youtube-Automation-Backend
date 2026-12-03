@@ -19,6 +19,7 @@ from app.core.exceptions import (
     AnalyticsScopeMissingError,
     AppException,
     CommentsPermissionMissingError,
+    DataQuotaExceededError,
     NotFoundError,
     ValidationError,
     YouTubeApiError,
@@ -61,12 +62,23 @@ from app.utils.google_credentials import COMMENTS_SCOPE, is_permission_error
 from app.utils.datetime_utils import ensure_utc, utc_now
 from app.utils.yt_analytics_sync import (
     REASON_COOLDOWN,
+    REASON_DAILY_LIMIT,
     REASON_RUNNING,
     active_failure,
     failure_marker,
     humanize_wait,
     is_failure_marker,
     sync_gate,
+)
+from app.utils.yt_channel_management import next_quota_reset, quota_day
+from app.utils.yt_data_budget import (
+    ceil_div,
+    full_sync_pages,
+    light_sync_pages,
+    needs_full_refresh,
+    select_light_refresh_ids,
+    sync_units_left,
+    video_batches,
 )
 from app.utils.yt_growth import GROWTH_DAYS, growth_values, pick_on_or_before
 from app.utils.yt_analytics import (
@@ -115,6 +127,10 @@ _TOP_VIDEO_METRICS = (
 )
 _VIEW_METRICS = "views,estimatedMinutesWatched"
 _SECTION_UNAVAILABLE = "YouTube did not return this report for the channel."
+# A Sync needs at least this many Data API units (channel + one playlist page + one batch).
+_MIN_SYNC_UNITS = 3
+# Used by "Sync all" to spread the budget over the channels it starts (a light Sync).
+_LIGHT_SYNC_UNITS_ESTIMATE = 4
 
 
 def _section(rows: list[Any], *, available: bool = True, message: Optional[str] = None) -> dict:
@@ -247,6 +263,49 @@ class YtAnalyticsService:
             logger.warning("YouTube call %s failed: %s", function.__name__, exc)
             raise classify_youtube_error(exc) from exc
 
+    # ───── Analytics Data API units (per user, per Pacific Time day; uploads count apart) ─────
+
+    async def _units_left(self, user_id: uuid.UUID) -> int:
+        used = await analytics_crud.get_unit_day(
+            self._session, user_id, quota_day(utc_now())
+        )
+        return sync_units_left(limit=settings.yt_data_units_daily_limit, sync_units=used)
+
+    @staticmethod
+    def _quota_error() -> DataQuotaExceededError:
+        now = utc_now()
+        wait = int((next_quota_reset(now) - now).total_seconds())
+        return DataQuotaExceededError(
+            wait,
+            "Today's limit for loading data from YouTube is used up for your account. "
+            f"It resets in {humanize_wait(wait)}; you can sync again then.",
+        )
+
+    async def _reserve_units(self, user_id: uuid.UUID, units: int, day=None) -> None:
+        """Spend Data API units before the calls that need them, or raise. Committed at
+        once, so the units stay spent even if the Sync fails later."""
+        if units <= 0:
+            return
+        allowed = await analytics_crud.reserve_sync_units(
+            self._session,
+            user_id=user_id,
+            day=day or quota_day(utc_now()),
+            units=units,
+            limit=settings.yt_data_units_daily_limit,
+        )
+        await self._session.commit()
+        if not allowed:
+            raise self._quota_error()
+
+    async def _refund_units(self, user_id: uuid.UUID, units: int, day=None) -> None:
+        """Give back reserved units that were not needed (a page that did not exist)."""
+        if units <= 0:
+            return
+        await analytics_crud.release_sync_units(
+            self._session, user_id=user_id, day=day or quota_day(utc_now()), units=units
+        )
+        await self._session.commit()
+
     async def _fetch_reports(
         self,
         user_id: uuid.UUID,
@@ -262,13 +321,19 @@ class YtAnalyticsService:
         for key, query in specs.items():
             # A cached report is used even when it is older than its TTL: only a Sync
             # (or the first time a range is opened) talks to YouTube, never a page refresh.
-            cached = (
-                None
-                if self._force_refresh
-                else await analytics_crud.get_cache(
-                    self._session, account.id, key, allow_stale=True
-                )
+            cached = await analytics_crud.get_cache(
+                self._session, account.id, key, allow_stale=True
             )
+            if (
+                cached is not None
+                and self._force_refresh
+                and not is_failure_marker(cached.payload)
+                and (utc_now() - ensure_utc(cached.fetched_at)).total_seconds()
+                >= settings.yt_analytics_report_min_refresh_seconds
+            ):
+                # A Sync asks YouTube again only for a report that is old enough: the
+                # numbers change once a day, so asking more often returns the same data.
+                cached = None
             failure = (
                 active_failure(
                     cached.payload,
@@ -418,6 +483,9 @@ class YtAnalyticsService:
                 f"{humanize_wait(wait)}.",
             )
 
+        if await self._units_left(user_id) < _MIN_SYNC_UNITS:
+            raise self._quota_error()
+
         claimed = await self._claim(user_id, account.id)
         await self._session.commit()
         record = await analytics_crud.get_sync(self._session, account.id)
@@ -445,6 +513,7 @@ class YtAnalyticsService:
         )
         started: list[SyncAllItem] = []
         skipped: list[SyncAllItem] = []
+        units_left = await self._units_left(user_id)
         for account in accounts:
             item = {"account_id": account.id, "channel_title": account.channel_title}
             if account.needs_reconnect:
@@ -461,7 +530,10 @@ class YtAnalyticsService:
                         next_sync_allowed_at=current.next_sync_allowed_at,
                     )
                 )
+            elif units_left < _MIN_SYNC_UNITS:
+                skipped.append(SyncAllItem(**item, result=REASON_DAILY_LIMIT))
             elif await self._claim(user_id, account.id):
+                units_left -= _LIGHT_SYNC_UNITS_ESTIMATE
                 started.append(SyncAllItem(**item, result="started"))
             else:
                 skipped.append(SyncAllItem(**item, result=REASON_RUNNING))
@@ -570,9 +642,21 @@ class YtAnalyticsService:
             self._force_refresh = False
 
     async def _sync_channel(self, user_id: uuid.UUID, account_id: uuid.UUID) -> int:
+        """Refresh the channel numbers and its videos, within the user's daily Data API units.
+
+        * Light Sync (most of them): channel info + the NEW videos + the newest videos
+          (their numbers change the most). A few units, whatever the channel size.
+        * Full refresh (first Sync, then at most once per ``yt_analytics_full_refresh_seconds``):
+          every video is read again and videos deleted on YouTube are removed.
+        Units are reserved before each call and refused once the daily limit is reached.
+        """
         account = await self._get_account(user_id, account_id)
         credentials = await self._credentials(user_id, account)
+        now = utc_now()
+        day = quota_day(now)
+        page_size = settings.yt_analytics_page_size
 
+        await self._reserve_units(user_id, 1, day)  # channels.list
         channel = await self._call(yt_api.fetch_channel_sync, credentials, account.channel_id)
         if not channel:
             raise NotFoundError("This channel could not be found on YouTube.")
@@ -580,7 +664,7 @@ class YtAnalyticsService:
         await analytics_crud.upsert_snapshot(
             self._session,
             account_id=account.id,
-            snapshot_date=utc_now().date(),
+            snapshot_date=now.date(),
             subscribers=channel["subscribers"],
             hidden_subscriber_count=channel["hidden_subscriber_count"],
             total_views=channel["total_views"],
@@ -594,28 +678,80 @@ class YtAnalyticsService:
             channel_thumbnail_url=channel.get("thumbnail_url"),
         )
 
+        stored = await analytics_crud.get_video_refresh_rows(self._session, account.id)
+        oldest = min((ensure_utc(row[2]) for row in stored), default=None)
+        full = needs_full_refresh(
+            stored_count=len(stored),
+            oldest_stats_synced_at=oldest,
+            now=now,
+            full_refresh_seconds=settings.yt_analytics_full_refresh_seconds,
+        )
+        video_count = int(channel["video_count"])
+        playlist_id = channel.get("uploads_playlist_id")
+
         video_ids: list[str] = []
         truncated = False
-        playlist_id = channel.get("uploads_playlist_id")
-        if playlist_id:
-            video_ids, truncated = await self._call(
-                yt_api.list_upload_video_ids_sync,
-                credentials,
-                playlist_id,
-                max_videos=settings.yt_analytics_max_videos,
+        if full:
+            if playlist_id:
+                pages = full_sync_pages(
+                    video_count=video_count,
+                    stored_count=len(stored),
+                    max_videos=settings.yt_analytics_max_videos,
+                    page_size=page_size,
+                )
+                await self._reserve_units(user_id, pages, day)
+                video_ids, truncated = await self._call(
+                    yt_api.list_upload_video_ids_sync,
+                    credentials,
+                    playlist_id,
+                    max_videos=settings.yt_analytics_max_videos,
+                    max_pages=pages,
+                )
+                used = pages if truncated else max(1, ceil_div(len(video_ids), page_size))
+                await self._refund_units(user_id, pages - used, day)
+        else:
+            new_ids: list[str] = []
+            if playlist_id:
+                pages = light_sync_pages(
+                    video_count=video_count, stored_count=len(stored), page_size=page_size
+                )
+                await self._reserve_units(user_id, pages, day)
+                new_ids, used = await self._call(
+                    yt_api.discover_new_video_ids_sync,
+                    credentials,
+                    playlist_id,
+                    known_ids={row[0] for row in stored},
+                    max_pages=pages,
+                )
+                await self._refund_units(user_id, pages - used, day)
+            video_ids = select_light_refresh_ids(
+                new_ids=new_ids,
+                stored=[(row[0], ensure_utc(row[1])) for row in stored],
+                recent_limit=settings.yt_analytics_light_recent_videos,
             )
 
         items: list[dict[str, Any]] = []
         if video_ids:
+            await self._reserve_units(user_id, video_batches(len(video_ids)), day)
             fetched = await self._call(yt_api.fetch_videos_sync, credentials, video_ids)
             items = [item for item in fetched if item["live_broadcast_content"] != "upcoming"]
 
         await analytics_crud.upsert_videos(
             self._session, account_id=account.id, user_id=user_id, items=items
         )
-        if not truncated and (items or channel["video_count"] == 0):
+        # Only a full refresh knows the complete list, so only it may remove videos.
+        if full and not truncated and (items or channel["video_count"] == 0):
             await analytics_crud.delete_videos_not_in(
                 self._session, account.id, [item["video_id"] for item in items]
+            )
+        elif full and truncated and items:
+            # Channels above the video limit: the newest videos were listed completely, so
+            # a stored video inside that part which is not listed any more was deleted.
+            await analytics_crud.delete_videos_not_in(
+                self._session,
+                account.id,
+                [item["video_id"] for item in items],
+                published_since=min(item["published_at"] for item in items),
             )
 
         videos = await analytics_crud.get_all_videos(self._session, account.id)
@@ -631,9 +767,13 @@ class YtAnalyticsService:
         await self._session.commit()
 
         logger.info(
-            "Analytics sync finished for account %s with %s videos", account.id, len(items)
+            "Analytics sync (%s) finished for account %s: %s videos refreshed, %s tracked",
+            "full" if full else "light",
+            account.id,
+            len(items),
+            len(videos),
         )
-        return len(items)
+        return len(videos)
 
     async def _growth(self, account_id: uuid.UUID):
         latest = await analytics_crud.get_latest_snapshot(self._session, account_id)
@@ -1130,6 +1270,7 @@ class YtAnalyticsService:
             fetched_at = ensure_utc(cached.fetched_at)
         else:
             credentials = await self._credentials(user_id, account)
+            await self._reserve_units(user_id, 1)  # commentThreads.list = 1 unit
             try:
                 comments = await asyncio.to_thread(
                     yt_api.fetch_comments_sync,

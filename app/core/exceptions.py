@@ -93,6 +93,15 @@ class SyncCooldownError(RateLimitedError):
         super().__init__(retry_after, message)
 
 
+class DataQuotaExceededError(RateLimitedError):
+    """The user used up the YouTube data units they may spend today."""
+
+    code = "data_quota_exceeded"
+
+    def __init__(self, retry_after: int, message=None) -> None:
+        super().__init__(retry_after, message)
+
+
 class ServiceUnavailableError(AppException):
     status_code = 503
     code = "service_unavailable"

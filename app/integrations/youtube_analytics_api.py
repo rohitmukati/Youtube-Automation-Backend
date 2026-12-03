@@ -7,6 +7,7 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 
 from app.config import settings
+from app.utils.yt_data_budget import stop_after_page
 from app.utils.yt_analytics import (
     is_short_video,
     parse_iso_datetime,
@@ -67,12 +68,19 @@ def fetch_channel_sync(credentials: Credentials, channel_id: str) -> dict[str, A
 
 
 def list_upload_video_ids_sync(
-    credentials: Credentials, playlist_id: str, *, max_videos: int
+    credentials: Credentials,
+    playlist_id: str,
+    *,
+    max_videos: int,
+    max_pages: Optional[int] = None,
 ) -> tuple[list[str], bool]:
+    """Every uploaded video id, newest first. ``truncated`` is True when the list is not
+    complete (``max_videos`` or ``max_pages`` reached), then nothing may be deleted."""
     youtube = _youtube(credentials)
     video_ids: list[str] = []
     page_token: Optional[str] = None
     truncated = False
+    pages = 0
     while True:
         response = (
             youtube.playlistItems()
@@ -84,6 +92,7 @@ def list_upload_video_ids_sync(
             )
             .execute()
         )
+        pages += 1
         for item in response.get("items", []):
             video_id = item.get("contentDetails", {}).get("videoId")
             if video_id:
@@ -95,7 +104,48 @@ def list_upload_video_ids_sync(
             break
         if not page_token:
             break
+        if max_pages is not None and pages >= max_pages:
+            truncated = True
+            break
     return list(dict.fromkeys(video_ids)), truncated
+
+
+def discover_new_video_ids_sync(
+    credentials: Credentials,
+    playlist_id: str,
+    *,
+    known_ids: set[str],
+    max_pages: int,
+) -> tuple[list[str], int]:
+    """New video ids only (a light Sync): read the playlist newest first and stop after
+    the page that holds a video we already know. Returns (unknown ids, pages read), never
+    more than ``max_pages`` pages (each page is one Data API unit)."""
+    youtube = _youtube(credentials)
+    found: list[str] = []
+    page_token: Optional[str] = None
+    pages = 0
+    while pages < max(1, max_pages):
+        response = (
+            youtube.playlistItems()
+            .list(
+                part="contentDetails",
+                playlistId=playlist_id,
+                maxResults=settings.yt_analytics_page_size,
+                pageToken=page_token,
+            )
+            .execute()
+        )
+        pages += 1
+        page_ids = [
+            item.get("contentDetails", {}).get("videoId")
+            for item in response.get("items", [])
+        ]
+        page_ids = [video_id for video_id in page_ids if video_id]
+        found.extend(video_id for video_id in page_ids if video_id not in known_ids)
+        page_token = response.get("nextPageToken")
+        if stop_after_page(page_ids, known_ids) or not page_token:
+            break
+    return list(dict.fromkeys(found)), pages
 
 
 def _normalize_video(item: dict) -> Optional[dict[str, Any]]:

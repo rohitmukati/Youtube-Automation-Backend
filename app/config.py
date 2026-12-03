@@ -23,9 +23,6 @@ class Settings(BaseSettings):
     log_sql: ClassVar[bool] = False
     api_v1_prefix: ClassVar[str] = "/api/v1"
 
-    db_pool_size: ClassVar[int] = 5
-    db_max_overflow: ClassVar[int] = 10
-
     jwt_algorithm: ClassVar[str] = "HS256"
     access_token_expire_minutes: ClassVar[int] = 30
     refresh_token_expire_days: ClassVar[int] = 7
@@ -168,8 +165,16 @@ class Settings(BaseSettings):
     yt_analytics_sync_failed_cooldown_seconds: ClassVar[int] = 300
     yt_analytics_sync_stale_seconds: ClassVar[int] = 900
     yt_analytics_report_ttl_seconds: ClassVar[int] = 3 * 3600
-    # A report YouTube failed to build is not asked for again for this long (or until a Sync).
-    yt_analytics_failure_retry_seconds: ClassVar[int] = 3600
+    # Analytics reports only change once a day (YouTube data is 2+ days behind). A Sync
+    # does not ask YouTube again for a report that was loaded more recently than this.
+    yt_analytics_report_min_refresh_seconds: ClassVar[int] = 20 * 3600
+    # A report YouTube failed to build is not asked for again for this long, a Sync
+    # included (it keeps showing "unavailable").
+    yt_analytics_failure_retry_seconds: ClassVar[int] = 6 * 3600
+    # Data API budget (units). A Sync fetches only new + the newest videos; every video is
+    # refreshed (and deleted ones removed) at most this often.
+    yt_analytics_full_refresh_seconds: ClassVar[int] = 20 * 3600
+    yt_analytics_light_recent_videos: ClassVar[int] = 100
     # Reports are served from the database even after the TTL above has passed; only a
     # Sync refreshes them. Rows are deleted this long after they went stale.
     yt_analytics_cache_retention_seconds: ClassVar[int] = 2 * 86400
@@ -314,6 +319,16 @@ class Settings(BaseSettings):
     # Set DB_AUTO_CREATE_TABLES=false in production and use `alembic upgrade head`.
     db_auto_create_tables: bool = True
 
+    # Database connections. EVERY process opens its own: the API (pool + overflow), each
+    # running upload task (task pool + overflow) and each short Celery task. The sum over all
+    # containers must stay below what the database / pooler allows. See docs/DB_CONNECTIONS.md.
+    db_pool_size: int = 5
+    db_max_overflow: int = 10
+    db_pool_timeout: int = 30
+    db_pool_recycle: int = 1800
+    db_task_pool_size: int = 2
+    db_task_max_overflow: int = 2
+
     # REDIS_URL=redis://localhost:6379/0   (rediss:// for TLS, e.g. ElastiCache with encryption)
     # Not set = no Redis: limits fall back to per-process memory (fine for local dev only).
     redis_url: Optional[SecretStr] = None
@@ -332,8 +347,20 @@ class Settings(BaseSettings):
     upload_total_slots: int = 20
     # Channels of one video that may upload in parallel (celery mode).
     upload_parallel_per_job: int = 3
-    # A user may always use at least this many slots, even when many users are active.
+    # When the fleet is mostly idle one video may use more channels at once:
+    # more than 50% of the slots free -> MID, more than 75% free -> HIGH.
+    # Running uploads are never stopped; the lower cap applies again to new starts.
+    upload_parallel_per_job_mid: int = 6
+    upload_parallel_per_job_high: int = 8
+    # Upper bound for one user's slots: max(this, total_slots // active_users).
+    # It is NOT a guarantee: with more active users than slots / this value, each
+    # user gets total_slots // active_users.
     upload_user_min_slots: int = 4
+
+    # YouTube Data API units one user may spend per (Pacific Time) day on Analytics
+    # (Sync, comments). Uploads are counted apart (yt_upload_daily_limit, 100 per user).
+    # Google's project-wide default is 10,000 units/day for everybody together.
+    yt_data_units_daily_limit: int = 9000
 
     # SENTRY_DSN=https://...  (empty = Sentry off)
     sentry_dsn: Optional[str] = None
@@ -449,11 +476,24 @@ class Settings(BaseSettings):
             raise ValueError("CELERY_BROKER_URL must start with redis:// or rediss://")
         return SecretStr(raw)
 
-    @field_validator("upload_total_slots", "upload_parallel_per_job", "upload_user_min_slots")
+    @field_validator(
+        "upload_total_slots",
+        "upload_parallel_per_job",
+        "upload_parallel_per_job_mid",
+        "upload_parallel_per_job_high",
+        "upload_user_min_slots",
+    )
     @classmethod
     def validate_positive_slots(cls, value: int) -> int:
         if value < 1 or value > 1000:
             raise ValueError("upload slot settings must be between 1 and 1000")
+        return value
+
+    @field_validator("yt_data_units_daily_limit")
+    @classmethod
+    def validate_data_units(cls, value: int) -> int:
+        if value < 0 or value > 1_000_000:
+            raise ValueError("YouTube data unit settings must be between 0 and 1000000")
         return value
 
     @field_validator("trusted_proxy_hops")

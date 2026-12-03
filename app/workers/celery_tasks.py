@@ -72,6 +72,8 @@ async def dispatch_once(factory) -> list[tuple[uuid.UUID, str, uuid.UUID]]:
             total_slots=settings.upload_total_slots,
             user_min_slots=settings.upload_user_min_slots,
             job_cap=settings.upload_parallel_per_job,
+            job_cap_mid=settings.upload_parallel_per_job_mid,
+            job_cap_high=settings.upload_parallel_per_job_high,
             candidate_limit=settings.upload_dispatch_candidate_limit,
         )
         await session.commit()

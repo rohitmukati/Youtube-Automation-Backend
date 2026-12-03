@@ -6,6 +6,7 @@ from app.models.storage_bucket import StorageFile, StorageFileTag
 from app.models.yt_ai_insights import YtAiReport
 from app.models.yt_analytics import (
     YtAnalyticsCache,
+    YtApiUnitDay,
     YtAnalyticsSync,
     YtChannelSnapshot,
     YtVideo,
@@ -22,6 +23,7 @@ __all__ = [
     "YtAiReport",
     "YtAnalyticsCache",
     "YtAnalyticsSync",
+    "YtApiUnitDay",
     "YtMediaAsset",
     "YtChannelSnapshot",
     "YtVideo",
